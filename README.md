@@ -220,8 +220,9 @@ Turn Max's DSP on before sending `start` — the object checks and will refuse (
 | `jit_matrix <name>` | Video frame from a classic Jitter object — normally sent automatically by whatever's patched into the left inlet. Char ARGB (4-plane) or RGB (3-plane) matrices only; convert upstream (e.g. `jit.matrix 4 char WxH`) if your source is float. |
 | `jit_gl_texture <name>` | Video frame from a `jit.gl.*` texture — sent automatically by a texture-outputting object patched into the left inlet. Not needed if you're using `@gl_context`. |
 | `gl_disconnect` | Manually stop the internal GL readback helper. Not usually needed — switching to a `jit_matrix` source does this automatically — but available if you want to stop GL reading without switching to a matrix. |
+| `status` | Query the current state on demand — see below. |
 
-The outlet reports status and errors as messages: `status connecting`, `status live`, `status stopped`, and `error <message>`.
+The outlet reports status and errors as messages: `status connecting`, `status live`, `status stopped`, and `error <message>`, pushed as things happen. Sending the object the `status` message additionally asks it to report a snapshot of the current state right now, as a burst of messages: `status state <idle\|connecting\|live>`, `status live <0\|1>`, `status uptime_sec <n>`, `status video_frames <n>`, `status audio_frames <n>`, `status bytes_sent <n>`, `status bitrate_kbps <n>`, `status video_kbps <n>`, `status audio_kbps <n>`. The bitrate/kbps figures are *measured* (bytes actually muxed since going live, divided by elapsed time), not the `@video_kbps`/`@audio_kbps` encoder targets.
 
 ### How it works
 
@@ -258,9 +259,10 @@ An example patch is at [`patchers/jit.rtmp.receive~.test.maxpat`](patchers/jit.r
 ### Quick start
 
 ```
-[jit.rtmp.receive~] → (left outlet, jit_matrix)         [jit.pwindow]
-                    → (middle outlet, multichannelsignal) [mc.dac~]
-                    → (right outlet, anything)           [print]
+[jit.rtmp.receive~] → (outlet 1, jit_matrix)              [jit.pwindow]
+                    → (outlet 2, multichannelsignal)       [mc.dac~]
+                    → (outlet 3, anything)                 [print]
+                    → (outlet 4 "dumpout", anything)       [print]
 ```
 
 ```
@@ -291,8 +293,11 @@ or from another Max patch running [`jit.rtmp.send~`](#jitrtmpsend) with the same
 |---|---|
 | `start` (alias `listen`) | Start the RTMP server at the configured `@url` and wait for a publisher. |
 | `stop` | Stop the server and disconnect any current publisher. |
+| `status` | Query the current state on demand — see below. |
 
-The rightmost outlet reports status and errors as messages: `status listening on <url>`, `status client connected`, `status live`, `status client disconnected`, `status stopped`, and `error <message>`.
+Outlet 3 reports status and errors as messages, pushed as things happen: `status listening on <url>`, `status client connected`, `status live`, `status client disconnected`, `status stopped`, and `error <message>`.
+
+Outlet 4, labeled `dumpout` (the same convention as `[coll]`, `[pattr]`, etc.), replies only to the `status` message above, on demand, as a burst of messages: `status state <idle|listening|connected|live>`, `status live <0|1>`, `status uptime_sec <n>`, `status video_frames <n>`, `status audio_frames <n>`, `status bytes_received <n>`, `status bitrate_kbps <n>`, `status video_kbps <n>`, `status audio_kbps <n>`. `state` is `connected` for a publisher that's connected but hasn't produced a usable audio/video stream yet, `live` once frames are actually decoding. The bitrate/kbps figures are *measured* — bytes of encoded packet data actually demuxed off the wire since the current publisher went live, divided by elapsed time — there's no `@video_kbps`-style target to compare against here, since the publisher (not this object) controls the encoding.
 
 ### How it works
 
@@ -360,8 +365,9 @@ MediaMTX's default bundled config also serves the same feed as HLS (`http://192.
 | `start` | Launch the server. |
 | `stop` | Stop it (graceful `SIGTERM`, escalating to a forced kill after ~1s if it doesn't exit). |
 | `restart` | `stop` then `start`. |
+| `status` | Query the current state on demand — see below. |
 
-The outlet reports status as messages: `status starting mediamtx`, `status mediamtx running (pid <n>)`, `status mediamtx stopped (...)`, `error <message>`, and `log <line>` for each line of the server's own console output (connection events, errors, etc. — useful for confirming a publisher/player actually connected).
+The outlet reports status as messages: `status starting mediamtx`, `status mediamtx running (pid <n>)`, `status mediamtx stopped (...)`, `error <message>`, and `log <line>` for each line of the server's own console output (connection events, errors, etc. — useful for confirming a publisher/player actually connected). Sending the object the `status` message additionally asks it to report a snapshot right now: `status running <0|1>`, `status uptime_sec <n>`, and (only while running) `status pid <n>`. This object is purely a process manager (see [How it works](#how-it-works-2)) — it doesn't see the RTMP stream itself, so this only covers the mediamtx *process* (running/pid/uptime), not per-stream stats like bitrate or viewer count. For those, query mediamtx's own HTTP API (disabled by default in the bundled config — see [mediamtx's own config reference](https://github.com/bluenviron/mediamtx#configuration)).
 
 ### How it works
 

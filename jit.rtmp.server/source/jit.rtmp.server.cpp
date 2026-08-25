@@ -123,10 +123,34 @@ public:
         }
     };
 
+    // On-demand snapshot, as opposed to the async "status starting mediamtx"/
+    // "status mediamtx running (pid ...)"/etc. events already pushed as
+    // things happen - this answers "what's going on *right now*". This
+    // object is purely a process manager (see file header) - it doesn't see
+    // the actual RTMP stream, so there's no bitrate/is-live/uptime-of-the-
+    // publish here, only the mediamtx process's own running/pid/uptime. For
+    // per-stream stats (bitrate, viewer count, etc.), query mediamtx's own
+    // HTTP API (disabled by default in the bundled config - see
+    // https://github.com/bluenviron/mediamtx#configuration).
+    message<> status { this, "status", "Report whether mediamtx is running, its pid, and how long it's been up.",
+        MIN_FUNCTION {
+            report_status();
+            return {};
+        }
+    };
+
 private:
     std::thread       m_manager_thread;
     std::atomic<bool> m_running { false };
     std::atomic<bool> m_stop_requested { false };
+
+    // Written on the manager thread once the child is actually spawned, read
+    // from whatever thread the "status" message arrives on - plain atomics,
+    // best-effort snapshot, no locking needed. m_start_ms is a steady_clock
+    // epoch in ms (0 = not running); only its elapsed delta against another
+    // steady_clock reading is ever used.
+    std::atomic<pid_t>   m_pid      { -1 };
+    std::atomic<int64_t> m_start_ms { 0 };
 
     status_mailbox           m_mailbox;
     std::unique_ptr<queue<>> m_status_queue_ptr;
@@ -140,6 +164,24 @@ private:
     void drain_status() {
         for (auto& msg : m_mailbox.drain())
             out_status.send(symbol(msg));
+    }
+
+    void report_status() {
+        bool running = m_running.load(std::memory_order_relaxed);
+        post_status(std::string("status running ") + (running ? "1" : "0"));
+
+        int64_t start_ms = m_start_ms.load(std::memory_order_relaxed);
+        if (!running || start_ms == 0) {
+            post_status("status uptime_sec 0");
+            return;
+        }
+
+        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t uptime_sec = std::max<int64_t>(0, (now_ms - start_ms) / 1000);
+
+        post_status("status uptime_sec " + std::to_string(uptime_sec));
+        post_status("status pid " + std::to_string((long)m_pid.load(std::memory_order_relaxed)));
     }
 
     // A function with a stable address inside this external's own loaded
@@ -264,6 +306,9 @@ private:
 
         int log_fd = stdout_pipe[0];
         post_status(std::string("status mediamtx running (pid ") + std::to_string(pid) + ")");
+        m_pid.store(pid, std::memory_order_relaxed);
+        m_start_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 
         bool                                   sigterm_sent = false;
         std::chrono::steady_clock::time_point  term_deadline;
@@ -315,6 +360,8 @@ private:
         else
             post_status("status mediamtx stopped");
 
+        m_pid.store(-1, std::memory_order_relaxed);
+        m_start_ms.store(0, std::memory_order_relaxed);
         m_running.store(false);
     }
 };

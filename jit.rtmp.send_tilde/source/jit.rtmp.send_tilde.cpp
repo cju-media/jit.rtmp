@@ -266,6 +266,16 @@ public:
         }
     };
 
+    // On-demand snapshot, as opposed to the async "status live"/"status stopped"/etc.
+    // events the other messages already push as things happen - this answers "what's
+    // going on *right now*" (state, uptime, measured bitrate, frame/byte counts).
+    message<> status { this, "status", "Report current state: idle/connecting/live, uptime, frame counts, measured bitrate.",
+        MIN_FUNCTION {
+            report_status();
+            return {};
+        }
+    };
+
     // -----------------------------------------------------------------
     // Audio: called on Max's audio thread. Must never block or allocate.
     //
@@ -339,6 +349,18 @@ private:
     std::atomic<bool> m_streaming { false };
     std::atomic<bool> m_stop_requested { false };
 
+    // === Status-query counters (written on the encoder thread, read from
+    // whatever thread the "status" message arrives on - all plain atomics,
+    // no locking needed for a best-effort snapshot). m_live_since_ms is a
+    // steady_clock epoch in ms, 0 meaning "not live"; only its elapsed delta
+    // against another steady_clock reading is ever used, so its absolute
+    // value doesn't need to mean anything outside this process. ===
+    std::atomic<int64_t>  m_live_since_ms   { 0 };
+    std::atomic<uint64_t> m_video_frames_sent { 0 };
+    std::atomic<uint64_t> m_audio_frames_sent { 0 };
+    std::atomic<uint64_t> m_video_bytes_sent  { 0 };
+    std::atomic<uint64_t> m_audio_bytes_sent  { 0 };
+
     AVFormatContext* m_fmt_ctx      = nullptr;
     AVCodecContext*  m_video_ctx    = nullptr;
     AVCodecContext*  m_audio_ctx    = nullptr;
@@ -360,6 +382,50 @@ private:
     void drain_status() {
         for (auto& msg : m_mailbox.drain())
             out_status.send(symbol(msg));
+    }
+
+    // Answers the "status" message: a multi-line snapshot of what's going on
+    // right now, as opposed to the async "status live"/"status stopped"/etc.
+    // events already posted elsewhere as things happen. Bitrate here is
+    // *measured* (bytes actually written to the muxer since going live,
+    // divided by elapsed time) rather than the @video_kbps/@audio_kbps
+    // targets, which are just encoder settings - this reflects reality,
+    // including container/NAL overhead and whatever the encoder actually did
+    // with a variable-bitrate codec. All reads are plain atomics; called from
+    // whatever thread the "status" message arrives on (normally Max's main
+    // thread), never the encoder thread.
+    void report_status() {
+        bool live = m_streaming.load(std::memory_order_relaxed);
+        int64_t since_ms = m_live_since_ms.load(std::memory_order_relaxed);
+        std::string state = !live ? "idle" : (since_ms != 0 ? "live" : "connecting");
+
+        post_status("status state " + state);
+        post_status(std::string("status live ") + (since_ms != 0 ? "1" : "0"));
+
+        if (since_ms == 0) {
+            post_status("status uptime_sec 0");
+            return;
+        }
+
+        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        double uptime_sec = std::max(0.0, (double)(now_ms - since_ms) / 1000.0);
+
+        uint64_t vframes = m_video_frames_sent.load(std::memory_order_relaxed);
+        uint64_t aframes = m_audio_frames_sent.load(std::memory_order_relaxed);
+        uint64_t vbytes  = m_video_bytes_sent.load(std::memory_order_relaxed);
+        uint64_t abytes  = m_audio_bytes_sent.load(std::memory_order_relaxed);
+
+        double video_kbps = uptime_sec > 0.0 ? (double)vbytes * 8.0 / 1000.0 / uptime_sec : 0.0;
+        double audio_kbps = uptime_sec > 0.0 ? (double)abytes * 8.0 / 1000.0 / uptime_sec : 0.0;
+
+        post_status("status uptime_sec " + std::to_string((long long)uptime_sec));
+        post_status("status video_frames " + std::to_string(vframes));
+        post_status("status audio_frames " + std::to_string(aframes));
+        post_status("status bytes_sent " + std::to_string(vbytes + abytes));
+        post_status("status bitrate_kbps " + std::to_string((long long)std::lround(video_kbps + audio_kbps)));
+        post_status("status video_kbps " + std::to_string((long long)std::lround(video_kbps)));
+        post_status("status audio_kbps " + std::to_string((long long)std::lround(audio_kbps)));
     }
 
     // -----------------------------------------------------------------
@@ -667,6 +733,11 @@ private:
 
         m_stop_requested.store(false);
         m_audio_ring.reset();
+        m_live_since_ms.store(0);
+        m_video_frames_sent.store(0);
+        m_audio_frames_sent.store(0);
+        m_video_bytes_sent.store(0);
+        m_audio_bytes_sent.store(0);
         m_streaming.store(true); // set before ensure_gl_asyncread_helper() since handle_gl_texture() checks it
 
         // Seed a black frame immediately so the video stream always has *something*
@@ -764,6 +835,8 @@ private:
         }
 
         post_status("status live");
+        m_live_since_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 
         run_encode_loop();
 
@@ -773,6 +846,7 @@ private:
         av_write_trailer(m_fmt_ctx);
 
         cleanup_ffmpeg();
+        m_live_since_ms.store(0);
         post_status("status stopped");
     }
 
@@ -982,7 +1056,16 @@ private:
             post_status(std::string("error av_interleaved_write_frame failed (") + (is_video ? "video" : "audio")
                         + "): " + errbuf);
         }
-        else if (should_log) {
+        else if (is_video) {
+            m_video_frames_sent.fetch_add(1, std::memory_order_relaxed);
+            m_video_bytes_sent.fetch_add((uint64_t)size, std::memory_order_relaxed);
+        }
+        else {
+            m_audio_frames_sent.fetch_add(1, std::memory_order_relaxed);
+            m_audio_bytes_sent.fetch_add((uint64_t)size, std::memory_order_relaxed);
+        }
+
+        if (ret >= 0 && should_log) {
             logged++;
             post_status(std::string("status ") + (is_video ? "video" : "audio") + " packet #" + std::to_string(logged)
                         + " pts=" + std::to_string(pts) + " dts=" + std::to_string(dts) + " size=" + std::to_string(size)

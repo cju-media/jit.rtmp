@@ -169,6 +169,13 @@ public:
     outlet<> out_audio   { this, "(multichannelsignal) decoded audio", "multichannelsignal" };
     outlet<> out_status  { this, "(anything) status / error messages" };
 
+    // Rightmost outlet, by Max convention named/labeled "dumpout" (as with
+    // [coll], [pattr], etc.) - dedicated to replying to the "status" message
+    // below, kept separate from out_status's async connect/live/disconnect
+    // event stream so a query reply is never mixed in with (or mistaken for)
+    // one of those unprompted events.
+    outlet<> out_dumpout { this, "dumpout" };
+
     jit_rtmp_receive(const atoms& args = {}) {
         if (!args.empty())
             url = args[0];
@@ -270,6 +277,17 @@ public:
         }
     };
 
+    // On-demand snapshot, as opposed to the async "status listening on
+    // ..."/"status client connected"/"status live"/etc. events out_status
+    // already pushes as things happen - this answers "what's going on right
+    // now", out the dedicated out_dumpout outlet.
+    message<> status { this, "status", "Report current state: idle/listening/connected/live, uptime, frame counts, measured bitrate.",
+        MIN_FUNCTION {
+            report_status();
+            return {};
+        }
+    };
+
     // -----------------------------------------------------------------
     // Audio: called on Max's audio thread. Must never block or allocate.
     // -----------------------------------------------------------------
@@ -315,6 +333,20 @@ private:
     std::atomic<bool> m_streaming { false };
     std::atomic<bool> m_stop_requested { false };
 
+    // === Status-query state (written on the decoder thread, read from
+    // whatever thread the "status" message arrives on - all plain atomics,
+    // no locking needed for a best-effort snapshot). m_live_since_ms is a
+    // steady_clock epoch in ms, 0 meaning "no publisher currently live"; only
+    // its elapsed delta against another steady_clock reading is ever used,
+    // so its absolute value doesn't need to mean anything outside this
+    // process. ===
+    std::atomic<bool>     m_client_connected  { false };
+    std::atomic<int64_t>  m_live_since_ms     { 0 };
+    std::atomic<uint64_t> m_video_frames_recv { 0 };
+    std::atomic<uint64_t> m_audio_frames_recv { 0 };
+    std::atomic<uint64_t> m_video_bytes_recv  { 0 };
+    std::atomic<uint64_t> m_audio_bytes_recv  { 0 };
+
     AVFormatContext* m_fmt_ctx       = nullptr;
     AVCodecContext*  m_video_dec_ctx = nullptr;
     AVCodecContext*  m_audio_dec_ctx = nullptr;
@@ -341,6 +373,53 @@ private:
     void drain_status() {
         for (auto& msg : m_mailbox.drain())
             out_status.send(symbol(msg));
+    }
+
+    // Answers the "status" message, out out_dumpout: a multi-line snapshot of
+    // what's going on right now. Unlike post_status()'s async events, this
+    // needs no mailbox/queue hop to the main thread - the "status" message
+    // handler already runs on whatever thread sent it (normally Max's main
+    // thread), and every value read here is a plain atomic, so replying
+    // inline is both correct and gives the on-demand query its expected
+    // synchronous, deterministic reply. Bitrate here is *measured* (bytes of
+    // encoded packet data actually demuxed off the wire since the current
+    // publisher went live, divided by elapsed time), not a codec setting -
+    // there's no equivalent target to compare it against on the receive
+    // side, since the publisher (not this object) controls that.
+    void report_status() {
+        bool listening = m_streaming.load(std::memory_order_relaxed);
+        bool connected = m_client_connected.load(std::memory_order_relaxed);
+        int64_t since_ms = m_live_since_ms.load(std::memory_order_relaxed);
+
+        std::string state = !listening ? "idle" : (!connected ? "listening" : (since_ms != 0 ? "live" : "connected"));
+
+        out_dumpout.send(symbol("status state " + state));
+        out_dumpout.send(symbol(std::string("status live ") + (since_ms != 0 ? "1" : "0")));
+
+        if (since_ms == 0) {
+            out_dumpout.send(symbol("status uptime_sec 0"));
+            return;
+        }
+
+        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        double uptime_sec = std::max(0.0, (double)(now_ms - since_ms) / 1000.0);
+
+        uint64_t vframes = m_video_frames_recv.load(std::memory_order_relaxed);
+        uint64_t aframes = m_audio_frames_recv.load(std::memory_order_relaxed);
+        uint64_t vbytes  = m_video_bytes_recv.load(std::memory_order_relaxed);
+        uint64_t abytes  = m_audio_bytes_recv.load(std::memory_order_relaxed);
+
+        double video_kbps = uptime_sec > 0.0 ? (double)vbytes * 8.0 / 1000.0 / uptime_sec : 0.0;
+        double audio_kbps = uptime_sec > 0.0 ? (double)abytes * 8.0 / 1000.0 / uptime_sec : 0.0;
+
+        out_dumpout.send(symbol("status uptime_sec " + std::to_string((long long)uptime_sec)));
+        out_dumpout.send(symbol("status video_frames " + std::to_string(vframes)));
+        out_dumpout.send(symbol("status audio_frames " + std::to_string(aframes)));
+        out_dumpout.send(symbol("status bytes_received " + std::to_string(vbytes + abytes)));
+        out_dumpout.send(symbol("status bitrate_kbps " + std::to_string((long long)std::lround(video_kbps + audio_kbps))));
+        out_dumpout.send(symbol("status video_kbps " + std::to_string((long long)std::lround(video_kbps))));
+        out_dumpout.send(symbol("status audio_kbps " + std::to_string((long long)std::lround(audio_kbps))));
     }
 
     // -----------------------------------------------------------------
@@ -663,6 +742,13 @@ private:
         avformat_network_init();
 
         while (!m_stop_requested.load(std::memory_order_relaxed)) {
+            // Reset unconditionally at the top of every iteration (initial entry
+            // and every `continue` below alike) rather than patching each
+            // individual early-exit path further down - covers "connected but
+            // never made it to a usable stream" the same as a clean disconnect.
+            m_client_connected.store(false, std::memory_order_relaxed);
+            m_live_since_ms.store(0, std::memory_order_relaxed);
+
             m_fmt_ctx = avformat_alloc_context();
             if (!m_fmt_ctx) {
                 post_status("error could not allocate format context");
@@ -694,6 +780,7 @@ private:
             }
 
             post_status("status client connected");
+            m_client_connected.store(true, std::memory_order_relaxed);
 
             if (avformat_find_stream_info(m_fmt_ctx, nullptr) < 0) {
                 post_status("error could not read stream info from incoming publish");
@@ -727,6 +814,12 @@ private:
 
             post_status("status live");
             m_audio_ring.reset();
+            m_video_frames_recv.store(0, std::memory_order_relaxed);
+            m_audio_frames_recv.store(0, std::memory_order_relaxed);
+            m_video_bytes_recv.store(0, std::memory_order_relaxed);
+            m_audio_bytes_recv.store(0, std::memory_order_relaxed);
+            m_live_since_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 
             AVPacket* pkt = av_packet_alloc();
             while (!m_stop_requested.load(std::memory_order_relaxed)) {
@@ -735,15 +828,23 @@ private:
                     av_packet_unref(pkt);
                     break; // EOF / disconnect / interrupted -> accept the next publisher
                 }
-                if (have_video && pkt->stream_index == video_idx)
+                if (have_video && pkt->stream_index == video_idx) {
+                    m_video_frames_recv.fetch_add(1, std::memory_order_relaxed);
+                    m_video_bytes_recv.fetch_add((uint64_t)std::max(0, pkt->size), std::memory_order_relaxed);
                     decode_video_packet(pkt);
-                else if (have_audio && pkt->stream_index == audio_idx)
+                }
+                else if (have_audio && pkt->stream_index == audio_idx) {
+                    m_audio_frames_recv.fetch_add(1, std::memory_order_relaxed);
+                    m_audio_bytes_recv.fetch_add((uint64_t)std::max(0, pkt->size), std::memory_order_relaxed);
                     decode_audio_packet(pkt);
+                }
                 av_packet_unref(pkt);
             }
             av_packet_free(&pkt);
 
             post_status("status client disconnected");
+            m_client_connected.store(false, std::memory_order_relaxed);
+            m_live_since_ms.store(0, std::memory_order_relaxed);
             close_decoders();
             close_input();
             // loop back and listen again, unless stop was requested
